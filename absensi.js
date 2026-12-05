@@ -1,23 +1,32 @@
 /* ============================================================
    ABSENSI & NILAI — logic
    Struktur Firestore:
-   - kelas_absensi { nama, jenjang, urutan, aktif }
+   - kelas_absensi { nama, jenjang, urutan, aktif, tahunAjaran:'2026/2027' }
    - siswa         { kelasId, nama, jk:'L'|'P', nisn, tanggalLahir:'YYYY-MM-DD', urutan }
    - pertemuan     { kelasId, tanggal:'YYYY-MM-DD', materi,
                       kehadiran: { [siswaId]: 'H'|'S'|'I'|'A' } }
      doc id = `${kelasId}_${tanggal}` (upsert per kelas+tanggal)
-   - nilai         { kelasId, siswaId, tp, nilai, tanggal }
-     doc id = `${kelasId}_${siswaId}_${tp}` (upsert per siswa+tp)
+     Semester ditentukan dari tanggal: Juli–Desember = Ganjil, Januari–Juni = Genap.
+   - nilai         { kelasId, siswaId, tp, nilai, tanggal, tahunAjaran, semester }
+     doc id 2026/2027 Ganjil (data lama) = `${kelasId}_${siswaId}_${tp}`
+     doc id periode lain                = `${kelasId}_${siswaId}_${TA}_${semester}_${tp}`
    - pengumuman    { judul, isi, aktif }  doc id = 'ujian' (dipakai di beranda index.html)
    - statistik     { total }              doc id = 'pengunjung' (total kunjungan, tidak publik)
    - statistik_harian { tanggal, jumlah } doc id = 'YYYY-MM-DD' (kunjungan per hari, tidak publik)
+
+   CATATAN PERIODE: data yang dibuat sebelum fitur periode (tanpa field tahunAjaran/semester)
+   otomatis dianggap milik 2026/2027 Ganjil. Tidak ada data lama yang dipindah/diubah ID-nya.
    ============================================================ */
 
 const TP_LIST = ['TP1','TP2','TP3','TP4','TP5','TP6','TP7','TP8'];
 const state = {
   kelasPublik: null,
+  publikTA: null,
+  cariTerakhir: null,
   editKelasId: null,
   adminKelasCache: [],
+  adminFilterTA: null,
+  kelasSelectCache: {},
   siswaCacheByKelas: {},
   lastRekap: null,
   lastJurnal: null,
@@ -32,6 +41,60 @@ function escapeHtml(str){
   return String(str).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#039;');
 }
 
+/* ---------------- PERIODE (Tahun Ajaran & Semester) ---------------- */
+const PERIODE_LAMA = { tahunAjaran: '2026/2027', semester: 'Ganjil' };
+
+function tanggalLokalHariIni(){
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function periodeDariTanggal(tgl){
+  const [y, m] = String(tgl).split('-').map(Number);
+  return m >= 7
+    ? { tahunAjaran: `${y}/${y+1}`, semester: 'Ganjil' }
+    : { tahunAjaran: `${y-1}/${y}`, semester: 'Genap' };
+}
+function periodeHariIni(){ return periodeDariTanggal(tanggalLokalHariIni()); }
+function taKelas(k){ return (k && k.tahunAjaran) || PERIODE_LAMA.tahunAjaran; }
+function semesterDefaultUntuk(ta){
+  const p = periodeHariIni();
+  if(ta === p.tahunAjaran) return p.semester;
+  return ta < p.tahunAjaran ? 'Genap' : 'Ganjil';
+}
+function isPeriodeLama(p){ return p.tahunAjaran === PERIODE_LAMA.tahunAjaran && p.semester === PERIODE_LAMA.semester; }
+function labelPeriode(p){ return `Semester ${p.semester} ${p.tahunAjaran}`; }
+function kodePeriode(p){ return `${p.tahunAjaran.replace('/','-')}_${p.semester}`; }
+function rentangTanggalPeriode(p){
+  const [y1, y2] = p.tahunAjaran.split('/').map(Number);
+  return p.semester === 'Ganjil' ? [`${y1}-07-01`, `${y1}-12-31`] : [`${y2}-01-01`, `${y2}-06-30`];
+}
+function tanggalDalamPeriode(tgl, p){
+  const [a, b] = rentangTanggalPeriode(p);
+  return !!tgl && tgl >= a && tgl <= b;
+}
+function nilaiMilikPeriode(d, p){
+  return (d.tahunAjaran || PERIODE_LAMA.tahunAjaran) === p.tahunAjaran
+      && (d.semester || PERIODE_LAMA.semester) === p.semester;
+}
+function idDokNilai(kelasId, siswaId, tp, p){
+  return isPeriodeLama(p) ? `${kelasId}_${siswaId}_${tp}` : `${kelasId}_${siswaId}_${kodePeriode(p)}_${tp}`;
+}
+function daftarTahunAjaran(ekstra){
+  const sekarang = periodeHariIni().tahunAjaran;
+  const y2 = Number(sekarang.split('/')[1]);
+  const set = new Set([PERIODE_LAMA.tahunAjaran, sekarang, `${y2}/${y2+1}`]);
+  (ekstra || []).forEach(t => { if(t) set.add(t); });
+  return [...set].sort().reverse();
+}
+function opsiTahunAjaran(terpilih, ekstra){
+  return daftarTahunAjaran(ekstra).map(t => `<option value="${t}" ${t===terpilih?'selected':''}>${t}</option>`).join('');
+}
+function periodeDariPilihan(kelasId, semesterSelId){
+  const k = state.kelasSelectCache[kelasId] || state.adminKelasCache.find(x => x.id === kelasId);
+  return { tahunAjaran: taKelas(k), semester: document.getElementById(semesterSelId).value };
+}
+function normNama(n){ return String(n || '').trim().toLowerCase().replace(/\s+/g,' '); }
+
 /* ---------------- PUBLIC ---------------- */
 function showPublicView(id){
   document.querySelectorAll('#publicApp > div').forEach(el => el.classList.add('hidden'));
@@ -41,35 +104,57 @@ function showPublicView(id){
 
 async function loadKelasPublik(){
   const box = document.getElementById('kelasPublikList');
+  const selTA = document.getElementById('publikTahunAjaran');
   box.innerHTML = '<div class="loading">Memuat daftar kelas…</div>';
   try{
     const snap = await db.collection('kelas_absensi').where('aktif','==',true).orderBy('jenjang').orderBy('urutan').get();
-    if(snap.empty){ box.innerHTML = '<div class="empty">Belum ada kelas terdaftar.</div>'; return; }
+    if(snap.empty){ box.innerHTML = '<div class="empty">Belum ada kelas terdaftar.</div>'; selTA.innerHTML = ''; return; }
+    const semua = [];
+    snap.forEach(doc => semua.push({id:doc.id, ...doc.data()}));
+
+    const taTersedia = [...new Set(semua.map(taKelas))].sort().reverse();
+    const sekarang = periodeHariIni().tahunAjaran;
+    if(!state.publikTA || !taTersedia.includes(state.publikTA)){
+      state.publikTA = taTersedia.includes(sekarang) ? sekarang : taTersedia[0];
+    }
+    selTA.innerHTML = taTersedia.map(t => `<option value="${t}" ${t===state.publikTA?'selected':''}>${t}</option>`).join('');
+
+    const list = semua.filter(k => taKelas(k) === state.publikTA);
+    if(!list.length){ box.innerHTML = '<div class="empty">Belum ada kelas untuk tahun ajaran ini.</div>'; return; }
     box.innerHTML = '<div class="grid-cards" id="gridKelasPublik"></div>';
     const grid = document.getElementById('gridKelasPublik');
-    snap.forEach(doc => {
-      const d = doc.data();
+    list.forEach(d => {
       const c = document.createElement('div');
       c.className = 'card';
       c.innerHTML = `<p class="k">${escapeHtml(d.nama)}</p><p class="d">Kelas ${escapeHtml(d.jenjang)}</p>`;
-      c.addEventListener('click', () => bukaRekapPublik(doc.id, d));
+      c.addEventListener('click', () => bukaRekapPublik(d.id, d));
       grid.appendChild(c);
     });
   }catch(err){
     box.innerHTML = `<div class="empty">Gagal memuat. ${escapeHtml(err.message)}</div>`;
   }
 }
+document.getElementById('publikTahunAjaran').addEventListener('change', (e) => { state.publikTA = e.target.value; loadKelasPublik(); });
 document.getElementById('crumbKelasPublik').addEventListener('click', () => { showPublicView('viewKelasPublik'); loadKelasPublik(); });
 
 async function bukaRekapPublik(kelasId, d){
   state.kelasPublik = {id:kelasId, ...d};
-  document.getElementById('rekapEyebrow').textContent = 'Kelas ' + d.jenjang;
+  state.cariTerakhir = null;
+  const ta = taKelas(d);
+  document.getElementById('rekapEyebrow').textContent = `Kelas ${d.jenjang} · Tahun Ajaran ${ta}`;
   document.getElementById('rekapTitle').textContent = d.nama;
+  const selSem = document.getElementById('publikSemester');
+  selSem.value = semesterDefaultUntuk(ta);
   showPublicView('viewRekapPublik');
-  await renderRekapPublikCari(kelasId, document.getElementById('rekapTable'));
+  await renderRekapPublikCari(kelasId, document.getElementById('rekapTable'), { tahunAjaran: ta, semester: selSem.value });
 }
+document.getElementById('publikSemester').addEventListener('change', (e) => {
+  const k = state.kelasPublik;
+  if(!k) return;
+  renderRekapPublikCari(k.id, document.getElementById('rekapTable'), { tahunAjaran: taKelas(k), semester: e.target.value });
+});
 
-async function renderRekapPublikCari(kelasId, box){
+async function renderRekapPublikCari(kelasId, box, periode){
   box.innerHTML = '<div class="loading">Memuat data…</div>';
   try{
     const [siswaSnap, pertemuanSnap, nilaiSnap] = await Promise.all([
@@ -86,8 +171,10 @@ async function renderRekapPublikCari(kelasId, box){
     siswaList.forEach(s => rekapHadir[s.id] = {H:0,S:0,I:0,A:0});
     let jumlahPertemuan = 0;
     pertemuanSnap.forEach(doc => {
+      const dp = doc.data();
+      if(!tanggalDalamPeriode(dp.tanggal, periode)) return;
       jumlahPertemuan++;
-      const keh = doc.data().kehadiran || {};
+      const keh = dp.kehadiran || {};
       siswaList.forEach(s => {
         const st = keh[s.id] || 'H';
         if(rekapHadir[s.id][st] !== undefined) rekapHadir[s.id][st]++;
@@ -98,12 +185,13 @@ async function renderRekapPublikCari(kelasId, box){
     siswaList.forEach(s => nilaiMap[s.id] = {});
     nilaiSnap.forEach(doc => {
       const d2 = doc.data();
+      if(!nilaiMilikPeriode(d2, periode)) return;
       if(!nilaiMap[d2.siswaId]) nilaiMap[d2.siswaId] = {};
       nilaiMap[d2.siswaId][d2.tp] = d2.nilai;
     });
 
     box.innerHTML = `
-      <p class="hint" style="margin-bottom:10px;">Masukkan NISN dan tanggal lahirmu untuk melihat rekap kehadiran &amp; nilai milikmu sendiri.</p>
+      <p class="hint" style="margin-bottom:10px;">Menampilkan data <b>${escapeHtml(labelPeriode(periode))}</b>. Masukkan NISN dan tanggal lahirmu untuk melihat rekap kehadiran &amp; nilai milikmu sendiri.</p>
       <div class="row" style="align-items:flex-end;">
         <div class="field" style="max-width:220px;margin-bottom:0;"><label>NISN</label><input type="text" id="cariNisn" maxlength="10" placeholder="10 digit NISN" autocomplete="off"></div>
         <div class="field" style="max-width:200px;margin-bottom:0;"><label>Tanggal Lahir</label><input type="date" id="cariLahir"></div>
@@ -115,7 +203,7 @@ async function renderRekapPublikCari(kelasId, box){
     const hasilCari = document.getElementById('hasilCariSiswa');
     const hasilData = document.getElementById('hasilDataSiswa');
 
-    document.getElementById('btnCariSiswa').addEventListener('click', () => {
+    function cari(){
       hasilData.innerHTML = '';
       const nisn = document.getElementById('cariNisn').value.trim();
       const lahir = document.getElementById('cariLahir').value;
@@ -123,9 +211,18 @@ async function renderRekapPublikCari(kelasId, box){
       if(!lahir){ hasilCari.innerHTML = '<div class="empty">Pilih tanggal lahir dahulu.</div>'; return; }
       const s = siswaList.find(x => x.nisn === nisn && x.tanggalLahir === lahir);
       if(!s){ hasilCari.innerHTML = '<div class="empty">NISN / tanggal lahir tidak cocok dengan data siswa di kelas ini.</div>'; return; }
+      state.cariTerakhir = { nisn, lahir };
       hasilCari.innerHTML = '';
       tampilkanDataSendiri(s, rekapHadir[s.id], nilaiMap[s.id]||{}, jumlahPertemuan, hasilData);
-    });
+    }
+    document.getElementById('btnCariSiswa').addEventListener('click', cari);
+
+    // kalau siswa ganti semester setelah berhasil mencari, tampilkan ulang otomatis
+    if(state.cariTerakhir){
+      document.getElementById('cariNisn').value = state.cariTerakhir.nisn;
+      document.getElementById('cariLahir').value = state.cariTerakhir.lahir;
+      cari();
+    }
 
     function tampilkanDataSendiri(s, r, nilaiSiswa, jumlahPertemuan, target){
       const pct = jumlahPertemuan ? Math.round((r.H/jumlahPertemuan)*100) : 0;
@@ -140,6 +237,7 @@ async function renderRekapPublikCari(kelasId, box){
       target.innerHTML = `
         <div class="list-item">
           <h4 style="font-size:16px;">${escapeHtml(s.nama)}</h4>
+          <div class="hint" style="margin:0;">${escapeHtml(labelPeriode(periode))}</div>
           <div class="row" style="margin:10px 0;">
             <div class="list-item" style="margin:0;padding:10px 14px;"><div class="hint" style="margin:0;">Hadir</div><b>${r.H}/${jumlahPertemuan}</b></div>
             <div class="list-item" style="margin:0;padding:10px 14px;"><div class="hint" style="margin:0;">% Hadir</div><b>${pct}%</b></div>
@@ -157,7 +255,7 @@ async function renderRekapPublikCari(kelasId, box){
   }
 }
 
-async function renderRekap(kelasId, box, isAdmin){
+async function renderRekap(kelasId, box, isAdmin, periode){
   box.innerHTML = '<div class="loading">Memuat data…</div>';
   try{
     const [siswaSnap, pertemuanSnap, nilaiSnap] = await Promise.all([
@@ -174,8 +272,9 @@ async function renderRekap(kelasId, box, isAdmin){
     siswaList.forEach(s => rekapHadir[s.id] = {H:0,S:0,I:0,A:0});
     let jumlahPertemuan = 0;
     pertemuanSnap.forEach(doc => {
-      jumlahPertemuan++;
       const d = doc.data();
+      if(!tanggalDalamPeriode(d.tanggal, periode)) return;
+      jumlahPertemuan++;
       const keh = d.kehadiran || {};
       siswaList.forEach(s => {
         const st = keh[s.id] || 'H';
@@ -187,11 +286,12 @@ async function renderRekap(kelasId, box, isAdmin){
     siswaList.forEach(s => nilaiMap[s.id] = {});
     nilaiSnap.forEach(doc => {
       const d = doc.data();
+      if(!nilaiMilikPeriode(d, periode)) return;
       if(!nilaiMap[d.siswaId]) nilaiMap[d.siswaId] = {};
       nilaiMap[d.siswaId][d.tp] = d.nilai;
     });
 
-    let html = `<div class="hint" style="margin-bottom:10px;">Jumlah pertemuan tercatat: ${jumlahPertemuan}</div>`;
+    let html = `<div class="hint" style="margin-bottom:10px;"><b>${escapeHtml(labelPeriode(periode))}</b> · Jumlah pertemuan tercatat: ${jumlahPertemuan}</div>`;
     html += '<div class="table-scroll"><table><thead><tr><th>No</th><th>Nama</th><th>Hadir</th><th>S</th><th>I</th><th>A</th><th>% Hadir</th>';
     TP_LIST.forEach(tp => html += `<th>${tp}</th>`);
     html += '<th>Rata-rata</th></tr></thead><tbody>';
@@ -214,8 +314,11 @@ async function renderRekap(kelasId, box, isAdmin){
     box.innerHTML = html;
 
     if(isAdmin){
-      const kelasInfo = state.adminKelasCache.find(k => k.id === kelasId) || {nama:'kelas'};
-      state.lastRekap = { kelasNama: kelasInfo.nama, siswaList, rekapHadir, jumlahPertemuan, nilaiMap };
+      const kelasInfo = state.kelasSelectCache[kelasId] || state.adminKelasCache.find(k => k.id === kelasId) || {nama:'kelas'};
+      state.lastRekap = {
+        kelasNama: kelasInfo.nama, siswaList, rekapHadir, jumlahPertemuan, nilaiMap,
+        periode, tahunAjaran: periode.tahunAjaran, semester: periode.semester
+      };
       const btnDownload = document.getElementById('btnDownloadRekap');
       if(btnDownload) btnDownload.disabled = false;
     }
@@ -243,7 +346,8 @@ function downloadRekapCSV(){
     rows.push([i+1, s.nama, rh.H, rh.S, rh.I, rh.A, pct, ...nilaiCols, rataRata]);
   });
 
-  const namaFile = `rekap-${r.kelasNama.replace(/\s+/g,'_')}.xlsx`;
+  const kode = r.periode ? '-' + kodePeriode(r.periode) : '';
+  const namaFile = `rekap-${r.kelasNama.replace(/\s+/g,'_')}${kode}.xlsx`;
 
   if(typeof XLSX === 'undefined'){
     // fallback ke CSV kalau library Excel gagal dimuat (mis. tidak ada koneksi internet)
@@ -266,7 +370,8 @@ function downloadRekapCSV(){
     ...TP_LIST.map(()=>({wch:6})), {wch:10}
   ];
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, r.kelasNama.substring(0,31) || 'Rekap');
+  const namaSheet = `${r.kelasNama} ${r.semester || ''}`.trim().replace(/[\\\/\?\*\[\]:]/g,'-');
+  XLSX.utils.book_append_sheet(wb, ws, namaSheet.substring(0,31) || 'Rekap');
   XLSX.writeFile(wb, namaFile);
 }
 document.getElementById('btnDownloadRekap').addEventListener('click', downloadRekapCSV);
@@ -329,22 +434,32 @@ function capitalize(s){ return s.charAt(0).toUpperCase()+s.slice(1); }
 /* ---------------- ADMIN: Kelas & Siswa ---------------- */
 async function loadKelasAdmin(){
   const box = document.getElementById('kelasAdminList');
+  const selTA = document.getElementById('adminFilterTA');
   box.innerHTML = '<div class="loading">Memuat…</div>';
   try{
     const snap = await db.collection('kelas_absensi').orderBy('jenjang').orderBy('urutan').get();
     state.adminKelasCache = [];
+    snap.forEach(doc => state.adminKelasCache.push({id:doc.id, ...doc.data()}));
+
+    if(!state.adminFilterTA) state.adminFilterTA = periodeHariIni().tahunAjaran;
+    selTA.innerHTML = `<option value="semua" ${state.adminFilterTA==='semua'?'selected':''}>Semua tahun ajaran</option>`
+      + opsiTahunAjaran(state.adminFilterTA, state.adminKelasCache.map(taKelas));
+
     if(snap.empty){ box.innerHTML = '<div class="empty">Belum ada kelas. Klik "+ Tambah Kelas".</div>'; return; }
+    const list = state.adminFilterTA === 'semua'
+      ? state.adminKelasCache
+      : state.adminKelasCache.filter(k => taKelas(k) === state.adminFilterTA);
+    if(!list.length){ box.innerHTML = '<div class="empty">Belum ada kelas untuk tahun ajaran ini. Klik "+ Tambah Kelas".</div>'; return; }
+
     box.innerHTML = '';
-    snap.forEach(doc => {
-      const d = doc.data();
-      state.adminKelasCache.push({id:doc.id, ...d});
+    list.forEach(d => {
       const item = document.createElement('div');
       item.className = 'list-item';
       item.innerHTML = `
         <div class="list-item-head">
           <div>
             <h4>${escapeHtml(d.nama)} <span class="badge ${d.aktif?'badge-h':'badge-a'}">${d.aktif?'Aktif':'Nonaktif'}</span></h4>
-            <div class="meta">Jenjang ${escapeHtml(d.jenjang)} · urutan ${d.urutan ?? '-'}</div>
+            <div class="meta">TA ${escapeHtml(taKelas(d))} · Jenjang ${escapeHtml(d.jenjang)} · urutan ${d.urutan ?? '-'}</div>
           </div>
           <div>
             <button class="icon-btn" data-act="siswa">Kelola Siswa</button>
@@ -352,15 +467,16 @@ async function loadKelasAdmin(){
             <button class="icon-btn danger" data-act="hapus">Hapus</button>
           </div>
         </div>`;
-      item.querySelector('[data-act="edit"]').addEventListener('click', () => openKelasModal(doc.id, d));
-      item.querySelector('[data-act="hapus"]').addEventListener('click', () => hapusKelas(doc.id, d.nama));
-      item.querySelector('[data-act="siswa"]').addEventListener('click', () => openSiswaModal(doc.id, d));
+      item.querySelector('[data-act="edit"]').addEventListener('click', () => openKelasModal(d.id, d));
+      item.querySelector('[data-act="hapus"]').addEventListener('click', () => hapusKelas(d.id, d.nama));
+      item.querySelector('[data-act="siswa"]').addEventListener('click', () => openSiswaModal(d.id, d));
       box.appendChild(item);
     });
   }catch(err){
     box.innerHTML = `<div class="empty">Gagal memuat. ${escapeHtml(err.message)}</div>`;
   }
 }
+document.getElementById('adminFilterTA').addEventListener('change', (e) => { state.adminFilterTA = e.target.value; loadKelasAdmin(); });
 
 document.getElementById('btnTambahKelas').addEventListener('click', () => openKelasModal(null, {}));
 document.getElementById('btnUrutkanKelas').addEventListener('click', urutkanKelasAZ);
@@ -372,7 +488,7 @@ async function urutkanKelasAZ(){
     const snap = await db.collection('kelas_absensi').get();
     const list = [];
     snap.forEach(doc => list.push({id:doc.id, ...doc.data()}));
-    // urutkan alfabetis dalam masing-masing jenjang (X, XI, XII)
+    // urutkan alfabetis dalam masing-masing jenjang (X, XI, XII), terpisah per tahun ajaran
     const jenjangOrder = {X:1, XI:2, XII:3};
     list.sort((a,b) => {
       const ja = jenjangOrder[a.jenjang] || 9;
@@ -383,8 +499,9 @@ async function urutkanKelasAZ(){
     const batch = db.batch();
     let counter = {};
     list.forEach(k => {
-      counter[k.jenjang] = (counter[k.jenjang] || 0) + 1;
-      batch.update(db.collection('kelas_absensi').doc(k.id), { urutan: counter[k.jenjang] });
+      const kunci = `${taKelas(k)}|${k.jenjang}`;
+      counter[kunci] = (counter[kunci] || 0) + 1;
+      batch.update(db.collection('kelas_absensi').doc(k.id), { urutan: counter[kunci] });
     });
     await batch.commit();
     loadKelasAdmin();
@@ -398,8 +515,12 @@ async function urutkanKelasAZ(){
 
 function openKelasModal(id, d){
   state.editKelasId = id;
+  const taAwal = id ? taKelas(d)
+    : (state.adminFilterTA && state.adminFilterTA !== 'semua' ? state.adminFilterTA : periodeHariIni().tahunAjaran);
   renderModal(`
     <h3>${id ? 'Edit' : 'Tambah'} Kelas</h3>
+    <div class="field"><label>Tahun Ajaran</label>
+      <select id="mKelasTA">${opsiTahunAjaran(taAwal, state.adminKelasCache.map(taKelas))}</select></div>
     <div class="field"><label>Nama Kelas</label>
       <input type="text" id="mKelasNama" value="${escapeHtml(d.nama||'')}" placeholder="Contoh: XII A 1.1"></div>
     <div class="field"><label>Jenjang</label>
@@ -428,7 +549,8 @@ async function simpanKelas(){
     nama,
     jenjang: document.getElementById('mKelasJenjang').value,
     urutan: Number(document.getElementById('mKelasUrutan').value) || 1,
-    aktif: document.getElementById('mKelasAktif').checked
+    aktif: document.getElementById('mKelasAktif').checked,
+    tahunAjaran: document.getElementById('mKelasTA').value
   };
   try{
     if(state.editKelasId) await db.collection('kelas_absensi').doc(state.editKelasId).update(payload);
@@ -444,13 +566,25 @@ async function hapusKelas(id, nama){
 }
 
 function openSiswaModal(kelasId, kelasData){
+  const opsiSalin = state.adminKelasCache
+    .filter(k => k.id !== kelasId)
+    .sort((a,b) => taKelas(b).localeCompare(taKelas(a)))
+    .map(k => `<option value="${k.id}">${escapeHtml(taKelas(k))} · ${escapeHtml(k.jenjang)} · ${escapeHtml(k.nama)}</option>`)
+    .join('');
   renderModal(`
-    <h3>Kelola Siswa — ${escapeHtml(kelasData.nama)}</h3>
+    <h3>Kelola Siswa — ${escapeHtml(kelasData.nama)} <span class="hint">(TA ${escapeHtml(taKelas(kelasData))})</span></h3>
     <div class="row" style="margin-bottom:10px;">
       <button class="btn btn-outline btn-sm" id="mBersihkanData">Bersihkan Data Siswa</button>
     </div>
     <div id="mBersihBanner"></div>
     <div id="siswaListWrap"><div class="loading">Memuat…</div></div>
+    <hr style="border:none;border-top:1px solid var(--line);margin:18px 0;">
+    <p class="hint"><b>Salin Siswa dari Kelas Lain</b> — untuk tahun ajaran baru: salin daftar siswa (nama, L/P, NISN, tanggal lahir) dari kelas tahun lalu ke kelas ini, tanpa input ulang. Siswa yang namanya sudah ada di kelas ini dilewati. Kelas asal beserta absensi &amp; nilainya <b>tidak berubah</b>.</p>
+    <div class="row" style="align-items:flex-end;margin-bottom:8px;">
+      <div class="field" style="flex:1;min-width:200px;margin-bottom:0;"><select id="mSalinDari"><option value="">— pilih kelas asal —</option>${opsiSalin}</select></div>
+      <button class="btn btn-outline btn-sm" id="mSalinBtn">Salin Siswa</button>
+    </div>
+    <div id="mSalinBanner"></div>
     <hr style="border:none;border-top:1px solid var(--line);margin:18px 0;">
     <p class="hint"><b>Update Data Siswa yang Sudah Terdaftar</b> — untuk mengisi NISN &amp; Tanggal Lahir siswa yang sudah ada di daftar (tanpa membuat duplikat). Sistem mencocokkan berdasarkan <b>nama persis sama</b> dengan yang sudah terdaftar. Paste dari Excel urutan kolom <b>Nama | L/P | NISN | Tanggal Lahir (YYYY-MM-DD)</b> — kolom L/P boleh dikosongkan kalau tidak mau diubah.</p>
     <div class="field"><textarea id="mSiswaUpdate" placeholder="Affan Faezha Alfattah	L	0108745362	2010-07-03
@@ -472,7 +606,45 @@ Siti Aisyah	P	0104882781	2010-02-07"></textarea></div>
   document.getElementById('mSiswaTambahBulk').addEventListener('click', () => tambahSiswaBulk(kelasId));
   document.getElementById('mSiswaUpdateBtn').addEventListener('click', () => updateSiswaBulk(kelasId));
   document.getElementById('mBersihkanData').addEventListener('click', () => bersihkanDataSiswa(kelasId));
+  document.getElementById('mSalinBtn').addEventListener('click', () => salinSiswaDariKelas(kelasId));
   loadSiswaList(kelasId);
+}
+
+async function salinSiswaDariKelas(kelasId){
+  const banner = document.getElementById('mSalinBanner');
+  const dariId = document.getElementById('mSalinDari').value;
+  if(!dariId){ bannerErr(banner, 'Pilih kelas asal dahulu.'); return; }
+  const asal = state.adminKelasCache.find(k => k.id === dariId);
+  if(!confirm(`Salin semua siswa dari "${asal ? asal.nama : 'kelas asal'}" ke kelas ini? Kelas asal tidak berubah.`)) return;
+  const btn = document.getElementById('mSalinBtn');
+  btn.disabled = true; btn.textContent = 'Menyalin…';
+  try{
+    const [srcSnap, dstSnap] = await Promise.all([
+      db.collection('siswa').where('kelasId','==',dariId).orderBy('nama').get(),
+      db.collection('siswa').where('kelasId','==',kelasId).get()
+    ]);
+    if(srcSnap.empty){ bannerErr(banner, 'Kelas asal belum punya siswa.'); return; }
+    const sudahAda = new Set();
+    dstSnap.forEach(doc => sudahAda.add(normNama(doc.data().nama)));
+    let urutan = dstSnap.size + 1;
+    const batch = db.batch();
+    let jumlahDisalin = 0, jumlahDilewati = 0;
+    srcSnap.forEach(doc => {
+      const d = doc.data();
+      if(sudahAda.has(normNama(d.nama))){ jumlahDilewati++; return; }
+      batch.set(db.collection('siswa').doc(), {
+        kelasId, nama: d.nama || '', jk: d.jk || '', nisn: d.nisn || '', tanggalLahir: d.tanggalLahir || '', urutan: urutan++
+      });
+      jumlahDisalin++;
+    });
+    if(jumlahDisalin > 0) await batch.commit();
+    bannerOk(banner, `${jumlahDisalin} siswa disalin${jumlahDilewati ? `, ${jumlahDilewati} dilewati karena sudah ada` : ''}. Hapus siswa yang tidak naik/pindah kelas lewat tombol Hapus di daftar.`);
+    loadSiswaList(kelasId);
+  }catch(err){
+    bannerErr(banner, 'Gagal menyalin: ' + escapeHtml(err.message));
+  }finally{
+    btn.disabled = false; btn.textContent = 'Salin Siswa';
+  }
 }
 
 async function updateSiswaBulk(kelasId){
@@ -670,11 +842,11 @@ function openEditSiswaMini(siswaId, nama, jk, nisn, tanggalLahir, kelasId){
       <button class="btn btn-outline btn-sm" data-act="batal-edit">Batal</button>
     </div>`;
   // tampilkan form edit tepat di bawah kartu siswa yang diklik
-const tombolAsal = wrap.querySelector(`[data-act="edit"][data-id="${siswaId}"]`);
-const kartuAsal = tombolAsal ? tombolAsal.closest('.list-item') : null;
-if(kartuAsal) kartuAsal.insertAdjacentElement('afterend', editBox);
-else wrap.prepend(editBox);
-editBox.scrollIntoView({behavior:'smooth', block:'center'});
+  const tombolAsal = wrap.querySelector(`[data-act="edit"][data-id="${siswaId}"]`);
+  const kartuAsal = tombolAsal ? tombolAsal.closest('.list-item') : null;
+  if(kartuAsal) kartuAsal.insertAdjacentElement('afterend', editBox);
+  else wrap.prepend(editBox);
+  editBox.scrollIntoView({behavior:'smooth', block:'center'});
   const inputNama = editBox.querySelector('.editSiswaNamaInput');
   const inputJk = editBox.querySelector('.editSiswaJkInput');
   const inputNisn = editBox.querySelector('.editSiswaNisnInput');
@@ -737,11 +909,14 @@ async function tambahSiswaBulk(kelasId){
 async function loadKelasSelects(){
   try{
     const snap = await db.collection('kelas_absensi').orderBy('jenjang').orderBy('urutan').get();
-    const optsBody = [];
-    snap.forEach(doc => {
-      const d = doc.data();
-      optsBody.push(`<option value="${doc.id}">${escapeHtml(d.jenjang)} · ${escapeHtml(d.nama)}</option>`);
-    });
+    const list = [];
+    snap.forEach(doc => list.push({id:doc.id, ...doc.data()}));
+    state.kelasSelectCache = {};
+    list.forEach(k => { state.kelasSelectCache[k.id] = k; });
+    // tahun ajaran terbaru di atas; di dalamnya tetap urut jenjang & urutan
+    list.sort((a,b) => taKelas(b).localeCompare(taKelas(a)));
+    const optsBody = list.map(d =>
+      `<option value="${d.id}">${escapeHtml(taKelas(d))} · ${escapeHtml(d.jenjang)} · ${escapeHtml(d.nama)}</option>`);
     ['selectKelasAbsen','selectKelasNilai','selectKelasRekap'].forEach(id => {
       document.getElementById(id).innerHTML = '<option value="">— pilih kelas —</option>' + optsBody.join('');
     });
@@ -769,7 +944,11 @@ async function muatAbsen(){
     const pertemuanDoc = await db.collection('pertemuan').doc(pertemuanId).get();
     const existing = pertemuanDoc.exists ? pertemuanDoc.data() : {kehadiran:{}, materi:''};
 
-    let html = `<div class="field"><label>Materi/Kegiatan (opsional)</label><input type="text" id="fMateri" value="${escapeHtml(existing.materi||'')}" placeholder="Contoh: Qawaid Bilangan (Adad)"></div>`;
+    const pTanggal = periodeDariTanggal(tanggal);
+    const kelasInfo = state.kelasSelectCache[kelasId];
+    const bedaTA = kelasInfo && taKelas(kelasInfo) !== pTanggal.tahunAjaran;
+    let html = `<p class="hint" style="margin-bottom:12px;">Pertemuan ini masuk ke <b>${escapeHtml(labelPeriode(pTanggal))}</b>.${bedaTA ? ` <b style="color:var(--red);">Perhatian: kelas ini terdaftar untuk TA ${escapeHtml(taKelas(kelasInfo))}, sedangkan tanggalnya masuk TA ${escapeHtml(pTanggal.tahunAjaran)}. Cek lagi kelas/tanggalnya.</b>` : ''}</p>`;
+    html += `<div class="field"><label>Materi/Kegiatan (opsional)</label><input type="text" id="fMateri" value="${escapeHtml(existing.materi||'')}" placeholder="Contoh: Qawaid Bilangan (Adad)"></div>`;
     siswaSnap.forEach(doc => {
       const d = doc.data();
       const st = (existing.kehadiran && existing.kehadiran[doc.id]) || 'H';
@@ -819,6 +998,14 @@ async function simpanAbsen(kelasId, tanggal, pertemuanId){
 
 /* ---------------- ADMIN: Input Nilai ---------------- */
 document.getElementById('btnMuatNilai').addEventListener('click', muatNilai);
+document.getElementById('selectKelasNilai').addEventListener('change', (e) => {
+  const k = state.kelasSelectCache[e.target.value];
+  if(k) document.getElementById('selectSemesterNilai').value = semesterDefaultUntuk(taKelas(k));
+  document.getElementById('nilaiForm').innerHTML = '<div class="empty">Pilih kelas, semester &amp; TP, lalu klik Muat.</div>';
+});
+document.getElementById('selectSemesterNilai').addEventListener('change', () => {
+  document.getElementById('nilaiForm').innerHTML = '<div class="empty">Semester diganti — klik Muat.</div>';
+});
 
 async function muatNilai(){
   const kelasId = document.getElementById('selectKelasNilai').value;
@@ -827,40 +1014,47 @@ async function muatNilai(){
   const banner = document.getElementById('nilaiBanner');
   banner.innerHTML = '';
   if(!kelasId){ alert('Pilih kelas dahulu.'); return; }
+  const periode = periodeDariPilihan(kelasId, 'selectSemesterNilai');
   box.innerHTML = '<div class="loading">Memuat…</div>';
   try{
     const siswaSnap = await db.collection('siswa').where('kelasId','==',kelasId).orderBy('nama').get();
     if(siswaSnap.empty){ box.innerHTML = '<div class="empty">Belum ada siswa di kelas ini.</div>'; return; }
     const nilaiSnap = await db.collection('nilai').where('kelasId','==',kelasId).where('tp','==',tp).get();
-    const nilaiMap = {};
-    nilaiSnap.forEach(doc => { nilaiMap[doc.data().siswaId] = doc.data().nilai; });
+    const nilaiMap = {}; // siswaId -> {nilai, docId}
+    nilaiSnap.forEach(doc => {
+      const d = doc.data();
+      if(!nilaiMilikPeriode(d, periode)) return;
+      nilaiMap[d.siswaId] = { nilai: d.nilai, docId: doc.id };
+    });
 
-    let html = '';
+    let html = `<p class="hint" style="margin-bottom:12px;">Mengisi nilai <b>${escapeHtml(tp)}</b> untuk <b>${escapeHtml(labelPeriode(periode))}</b>.</p>`;
     siswaSnap.forEach(doc => {
       const d = doc.data();
-      const v = nilaiMap[doc.id];
-      const sudahAda = v !== undefined ? '1' : '0';
-      html += `<div class="attend-row" data-siswa="${doc.id}" data-sudah-ada="${sudahAda}">
+      const ada = nilaiMap[doc.id];
+      const v = ada ? ada.nilai : undefined;
+      html += `<div class="attend-row" data-siswa="${doc.id}" data-sudah-ada="${ada ? '1' : '0'}" data-doc-id="${ada ? escapeHtml(ada.docId) : ''}">
         <span class="nm">${escapeHtml(d.nama)}</span>
         <div class="row" style="gap:8px;margin:0;">
           <input type="number" min="0" max="100" style="width:90px;padding:8px 10px;border:1.5px solid var(--line);border-radius:6px;" value="${v!==undefined?v:''}" placeholder="0-100">
-          ${v!==undefined ? `<button type="button" class="icon-btn danger btn-hapus-nilai" data-siswa="${doc.id}">Hapus</button>` : ''}
+          ${ada ? `<button type="button" class="icon-btn danger btn-hapus-nilai" data-siswa="${doc.id}">Hapus</button>` : ''}
         </div>
       </div>`;
     });
-    html += `<button class="btn btn-solid" id="btnSimpanNilai" style="margin-top:14px;">Simpan Nilai ${tp}</button>`;
+    html += `<button class="btn btn-solid" id="btnSimpanNilai" style="margin-top:14px;">Simpan Nilai ${tp} — ${escapeHtml(periode.semester)} ${escapeHtml(periode.tahunAjaran)}</button>`;
     box.innerHTML = html;
-    document.getElementById('btnSimpanNilai').addEventListener('click', () => simpanNilaiBulk(kelasId, tp));
+    document.getElementById('btnSimpanNilai').addEventListener('click', () => simpanNilaiBulk(kelasId, tp, periode));
     box.querySelectorAll('.btn-hapus-nilai').forEach(btn => {
       btn.addEventListener('click', async () => {
         const siswaId = btn.dataset.siswa;
         const row = box.querySelector(`.attend-row[data-siswa="${siswaId}"]`);
         const namaSiswa = row.querySelector('.nm').textContent;
-        if(!confirm(`Hapus nilai ${tp} untuk "${namaSiswa}"? Tindakan ini langsung tersimpan, tidak perlu klik Simpan lagi.`)) return;
+        if(!confirm(`Hapus nilai ${tp} (${labelPeriode(periode)}) untuk "${namaSiswa}"? Tindakan ini langsung tersimpan, tidak perlu klik Simpan lagi.`)) return;
         try{
-          await db.collection('nilai').doc(`${kelasId}_${siswaId}_${tp}`).delete();
+          const docId = row.dataset.docId || idDokNilai(kelasId, siswaId, tp, periode);
+          await db.collection('nilai').doc(docId).delete();
           row.querySelector('input').value = '';
           row.dataset.sudahAda = '0';
+          row.dataset.docId = '';
           btn.remove();
           bannerOk(banner, `Nilai ${namaSiswa} berhasil dihapus.`);
         }catch(err){
@@ -873,29 +1067,32 @@ async function muatNilai(){
   }
 }
 
-async function simpanNilaiBulk(kelasId, tp){
+async function simpanNilaiBulk(kelasId, tp, periode){
   const banner = document.getElementById('nilaiBanner');
   const rows = document.querySelectorAll('#nilaiForm .attend-row');
   try{
     const batch = db.batch();
-    const tanggal = new Date().toISOString().slice(0,10);
+    const tanggal = tanggalLokalHariIni();
     let jumlahDihapus = 0, jumlahDisimpan = 0;
     rows.forEach(row => {
       const siswaId = row.dataset.siswa;
       const input = row.querySelector('input');
       const val = input.value.trim();
-      const ref = db.collection('nilai').doc(`${kelasId}_${siswaId}_${tp}`);
+      // pakai ID dokumen yang sudah ada kalau ada; kalau baru, ID sesuai periode
+      const ref = db.collection('nilai').doc(row.dataset.docId || idDokNilai(kelasId, siswaId, tp, periode));
       if(val === ''){
-        // PERBAIKAN: field yang dikosongkan padahal sebelumnya sudah punya nilai -> hapus dari database,
-        // bukan dibiarkan (sebelumnya nilai lama nyangkut terus meski field dikosongkan).
+        // field yang dikosongkan padahal sebelumnya sudah punya nilai -> hapus dari database
         if(row.dataset.sudahAda === '1'){ batch.delete(ref); jumlahDihapus++; }
         return;
       }
-      batch.set(ref, { kelasId, siswaId, tp, nilai: Number(val), tanggal });
+      batch.set(ref, {
+        kelasId, siswaId, tp, nilai: Number(val), tanggal,
+        tahunAjaran: periode.tahunAjaran, semester: periode.semester
+      });
       jumlahDisimpan++;
     });
     await batch.commit();
-    bannerOk(banner, `${jumlahDisimpan} nilai ${tp} tersimpan${jumlahDihapus ? `, ${jumlahDihapus} nilai dihapus (field dikosongkan)` : ''}.`);
+    bannerOk(banner, `${jumlahDisimpan} nilai ${tp} (${escapeHtml(labelPeriode(periode))}) tersimpan${jumlahDihapus ? `, ${jumlahDihapus} nilai dihapus (field dikosongkan)` : ''}.`);
     muatNilai();
   }catch(err){
     bannerErr(banner, 'Gagal menyimpan: ' + escapeHtml(err.message));
@@ -903,16 +1100,23 @@ async function simpanNilaiBulk(kelasId, tp){
 }
 
 /* ---------------- ADMIN: Rekap ---------------- */
-document.getElementById('selectKelasRekap').addEventListener('change', (e) => {
+function tampilkanRekapAdmin(){
+  const kelasId = document.getElementById('selectKelasRekap').value;
   const box = document.getElementById('rekapAdminTable');
-  if(e.target.value){
-    renderRekap(e.target.value, box, true);
+  if(kelasId){
+    renderRekap(kelasId, box, true, periodeDariPilihan(kelasId, 'selectSemesterRekap'));
   } else {
     box.innerHTML = '<div class="empty">Pilih kelas untuk melihat rekap.</div>';
     state.lastRekap = null;
     document.getElementById('btnDownloadRekap').disabled = true;
   }
+}
+document.getElementById('selectKelasRekap').addEventListener('change', (e) => {
+  const k = state.kelasSelectCache[e.target.value];
+  if(k) document.getElementById('selectSemesterRekap').value = semesterDefaultUntuk(taKelas(k));
+  tampilkanRekapAdmin();
 });
+document.getElementById('selectSemesterRekap').addEventListener('change', tampilkanRekapAdmin);
 
 /* ---------------- ADMIN: Pengumuman ---------------- */
 function toggleFieldSumberPengumuman(){
@@ -1071,7 +1275,6 @@ async function loadStatistikPengunjung(){
 
 function formatTanggalPendek(tglStr){
   const [y,m,d] = tglStr.split('-').map(Number);
-  const dateObj = new Date(y, m-1, d);
   return `${d} ${NAMA_BULAN_ID[m-1].substring(0,3)}`;
 }
 
@@ -1085,7 +1288,6 @@ function renderChartPengunjung(series, wrap){
   series.forEach(s => {
     const heightPct = Math.max((s.jumlah / maxVal) * 100, s.jumlah > 0 ? 4 : 0);
     const [y,m,d] = s.tanggal.split('-').map(Number);
-    const dateObj = new Date(y, m-1, d);
     const lbl = `${d}/${m}`;
     bars += `<div class="chart-bar-col" title="${lbl}: ${s.jumlah} pengunjung">
         <div class="chart-bar-val">${s.jumlah > 0 ? s.jumlah : ''}</div>
@@ -1443,17 +1645,46 @@ function bersihkanNilaiUntukExport(val){
   return val;
 }
 
+// Koleksi inti absensi & nilai — backup dianggap gagal kalau salah satu ini tidak terbaca.
+const KOLEKSI_WAJIB_BACKUP = ['kelas_absensi','siswa','pertemuan','nilai'];
+
 async function ambilSemuaDataBackup(onProgress){
   const hasil = {};
+  const dilewati = []; // [{nama, alasan}]
   for(const nama of KOLEKSI_BACKUP){
     if(onProgress) onProgress(nama);
-    const snap = await db.collection(nama).get();
     hasil[nama] = [];
-    snap.forEach(doc => {
-      hasil[nama].push({ id: doc.id, ...bersihkanNilaiUntukExport(doc.data()) });
-    });
+    try{
+      const snap = await db.collection(nama).get();
+      snap.forEach(doc => {
+        hasil[nama].push({ id: doc.id, ...bersihkanNilaiUntukExport(doc.data()) });
+      });
+    }catch(err){
+      // Koleksi yang ditolak aturan Firestore (mis. pengaturan_guru milik akun lain)
+      // dilewati agar backup koleksi lain tetap jalan.
+      if(nama === 'pengaturan_guru' && auth.currentUser){
+        try{
+          const own = await db.collection(nama).doc(auth.currentUser.uid).get();
+          if(own.exists) hasil[nama].push({ id: own.id, ...bersihkanNilaiUntukExport(own.data()) });
+          continue;
+        }catch(e2){ /* tetap catat sebagai dilewati */ }
+      }
+      dilewati.push({ nama, alasan: err.message });
+    }
   }
-  return hasil;
+  const wajibGagal = dilewati.filter(d => KOLEKSI_WAJIB_BACKUP.includes(d.nama)).map(d => d.nama);
+  if(wajibGagal.length){
+    throw new Error(`Koleksi penting tidak bisa dibaca: ${wajibGagal.join(', ')}. Cek aturan (Rules) Firestore.`);
+  }
+  return { data: hasil, dilewati };
+}
+
+function pesanBackupSelesai(jenis, dilewati){
+  let msg = `Backup ${jenis} berhasil didownload. Data absensi, nilai, kelas &amp; siswa lengkap.`;
+  if(dilewati.length){
+    msg += `<br><b>Dilewati karena tidak diizinkan aturan Firestore:</b> ${dilewati.map(d => escapeHtml(d.nama)).join(', ')}.`;
+  }
+  return msg;
 }
 
 function unduhBlob(blob, namaFile){
@@ -1469,12 +1700,12 @@ document.getElementById('btnBackupJson').addEventListener('click', async () => {
   const btn = document.getElementById('btnBackupJson');
   btn.disabled = true;
   try{
-    const data = await ambilSemuaDataBackup((nama) => { btn.textContent = `Mengambil ${nama}…`; });
-    const paket = { dibuatPada: new Date().toISOString(), data };
+    const { data, dilewati } = await ambilSemuaDataBackup((nama) => { btn.textContent = `Mengambil ${nama}…`; });
+    const paket = { dibuatPada: new Date().toISOString(), koleksiDilewati: dilewati.map(d => d.nama), data };
     const blob = new Blob([JSON.stringify(paket, null, 2)], {type:'application/json'});
-    const tgl = new Date().toISOString().slice(0,10);
+    const tgl = tanggalLokalHariIni();
     unduhBlob(blob, `backup-arabic-class-${tgl}.json`);
-    bannerOk(banner, 'Backup JSON berhasil didownload.');
+    bannerOk(banner, pesanBackupSelesai('JSON', dilewati));
   }catch(err){
     bannerErr(banner, 'Gagal membuat backup: ' + escapeHtml(err.message));
   }finally{
@@ -1488,7 +1719,7 @@ document.getElementById('btnBackupExcel').addEventListener('click', async () => 
   if(typeof XLSX === 'undefined'){ bannerErr(banner, 'Modul Excel gagal dimuat, coba lagi saat koneksi stabil.'); return; }
   btn.disabled = true;
   try{
-    const data = await ambilSemuaDataBackup((nama) => { btn.textContent = `Mengambil ${nama}…`; });
+    const { data, dilewati } = await ambilSemuaDataBackup((nama) => { btn.textContent = `Mengambil ${nama}…`; });
     const wb = XLSX.utils.book_new();
     KOLEKSI_BACKUP.forEach(nama => {
       const rows = data[nama];
@@ -1504,9 +1735,9 @@ document.getElementById('btnBackupExcel').addEventListener('click', async () => 
         : XLSX.utils.aoa_to_sheet([['(kosong)']]);
       XLSX.utils.book_append_sheet(wb, ws, nama.substring(0,31));
     });
-    const tgl = new Date().toISOString().slice(0,10);
+    const tgl = tanggalLokalHariIni();
     XLSX.writeFile(wb, `backup-arabic-class-${tgl}.xlsx`);
-    bannerOk(banner, 'Backup Excel berhasil didownload.');
+    bannerOk(banner, pesanBackupSelesai('Excel', dilewati));
   }catch(err){
     bannerErr(banner, 'Gagal membuat backup: ' + escapeHtml(err.message));
   }finally{

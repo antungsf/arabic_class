@@ -131,6 +131,7 @@
     <span class="eyebrow">Absensi &amp; Nilai</span>
     <h1>Pilih kelas</h1>
     <p class="lead">Lihat rekap kehadiran dan nilai asesmen formatif per kelas.</p>
+    <div class="field" style="max-width:220px;"><label>Tahun Ajaran</label><select id="publikTahunAjaran"></select></div>
     <div id="kelasPublikList"><div class="loading">Memuat daftar kelas…</div></div>
   </div>
 
@@ -139,6 +140,11 @@
     <span class="eyebrow" id="rekapEyebrow">Kelas</span>
     <h1 id="rekapTitle">Rekap Kehadiran &amp; Nilai</h1>
     <p class="lead">Cari namamu untuk melihat rekap kehadiran dan nilai asesmen formatif (TP1–TP8) milikmu sendiri.</p>
+    <div class="field" style="max-width:220px;"><label>Semester</label>
+      <select id="publikSemester">
+        <option value="Ganjil">Ganjil</option>
+        <option value="Genap">Genap</option>
+      </select></div>
     <div id="rekapTable"><div class="loading">Memuat data…</div></div>
   </div>
 </main>
@@ -187,12 +193,13 @@
     <!-- Tab: Kelas & Siswa -->
     <div id="tabKelas">
       <div class="row-between">
-        <p class="lead" style="margin:0;">Kelas yang dikelola (mis. X-F, XII-A1.1, dst).</p>
+        <p class="lead" style="margin:0;">Kelas yang dikelola (mis. X-F, XII-A1.1, dst). Setiap tahun ajaran punya daftar kelas sendiri.</p>
         <div class="row">
           <button class="btn btn-outline btn-sm" id="btnUrutkanKelas">Urutkan A-Z</button>
           <button class="btn btn-gold btn-sm" id="btnTambahKelas">+ Tambah Kelas</button>
         </div>
       </div>
+      <div class="field" style="max-width:240px;"><label>Tahun Ajaran</label><select id="adminFilterTA"></select></div>
       <div id="kelasAdminList"><div class="loading">Memuat…</div></div>
     </div>
 
@@ -203,6 +210,7 @@
         <div class="field" style="max-width:200px;margin-bottom:0;"><label>Tanggal</label><input type="date" id="tanggalAbsen"></div>
         <button class="btn btn-outline btn-sm" id="btnMuatAbsen">Muat</button>
       </div>
+      <p class="hint">Semester mengikuti tanggal: Juli–Desember = Ganjil, Januari–Juni = Genap.</p>
       <div id="absenBanner"></div>
       <div id="absenForm"><div class="empty">Pilih kelas &amp; tanggal, lalu klik Muat.</div></div>
     </div>
@@ -211,6 +219,12 @@
     <div id="tabNilai" class="hidden">
       <div class="row" style="align-items:flex-end;">
         <div class="field" style="max-width:280px;margin-bottom:0;"><label>Kelas</label><select id="selectKelasNilai"></select></div>
+        <div class="field" style="max-width:140px;margin-bottom:0;"><label>Semester</label>
+          <select id="selectSemesterNilai">
+            <option value="Ganjil">Ganjil</option>
+            <option value="Genap">Genap</option>
+          </select>
+        </div>
         <div class="field" style="max-width:160px;margin-bottom:0;"><label>Tujuan Pembelajaran</label>
           <select id="selectTP">
             <option>TP1</option><option>TP2</option><option>TP3</option><option>TP4</option>
@@ -219,14 +233,20 @@
         </div>
         <button class="btn btn-outline btn-sm" id="btnMuatNilai">Muat</button>
       </div>
-      <div id="nilaiBanner"></div>
-      <div id="nilaiForm"><div class="empty">Pilih kelas &amp; TP, lalu klik Muat.</div></div>
+      <div id="nilaiBanner" style="margin-top:12px;"></div>
+      <div id="nilaiForm"><div class="empty">Pilih kelas, semester &amp; TP, lalu klik Muat.</div></div>
     </div>
 
     <!-- Tab: Rekap -->
     <div id="tabRekap" class="hidden">
       <div class="row" style="align-items:flex-end;">
         <div class="field" style="max-width:280px;margin-bottom:0;"><label>Kelas</label><select id="selectKelasRekap"></select></div>
+        <div class="field" style="max-width:140px;margin-bottom:0;"><label>Semester</label>
+          <select id="selectSemesterRekap">
+            <option value="Ganjil">Ganjil</option>
+            <option value="Genap">Genap</option>
+          </select>
+        </div>
         <button class="btn btn-outline btn-sm" id="btnDownloadRekap" disabled>Download Excel</button>
       </div>
       <div id="rekapAdminTable" style="margin-top:16px;"><div class="empty">Pilih kelas untuk melihat rekap.</div></div>
