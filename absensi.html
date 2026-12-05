@@ -399,6 +399,22 @@
         </div>
         <p class="hint" style="margin-top:16px;">Disarankan: download backup ini secara rutin (misal tiap akhir bulan), simpan di Google Drive atau laptop, terpisah dari sistem ini.</p>
       </div>
+
+      <div class="list-item" style="margin-top:20px;">
+        <h4 style="margin-bottom:8px;">Pulihkan dari Backup (JSON)</h4>
+        <p class="hint" style="margin-bottom:14px;">Mengembalikan data yang <b>terhapus/hilang</b> dari file backup JSON. Aman: data yang masih ada di sistem <b>tidak pernah ditimpa</b> — hanya data yang sudah tidak ada yang dikembalikan. Sebelum dijalankan, akan tampil dulu ringkasan apa saja yang akan dikembalikan.</p>
+        <div class="field" style="max-width:420px;"><label>File backup (.json)</label><input type="file" id="filePulihkan" accept="application/json,.json"></div>
+        <div class="field">
+          <label>Bagian yang dipulihkan</label>
+          <div id="pilihanPulihkan" class="row" style="gap:14px;"></div>
+        </div>
+        <div id="pulihkanBanner"></div>
+        <div id="pulihkanPratinjau"></div>
+        <div class="row">
+          <button class="btn btn-outline" id="btnCekPulihkan">Periksa File</button>
+          <button class="btn btn-danger hidden" id="btnJalankanPulihkan">Pulihkan Sekarang</button>
+        </div>
+      </div>
     </div>
   </div>
 </main>
@@ -428,7 +444,7 @@ const auth = firebase.auth();
 const storage = firebase.storage();
 const CONFIG_BELUM_DIISI = firebaseConfig.apiKey === "GANTI_DENGAN_API_KEY";
 </script>
-<script src="absensi.js?v=2026-12-05b"></script>
+<script src="absensi.js?v=2026-12-05c"></script>
 <script src="absensi-pdf.js"></script>
 </body>
 </html>

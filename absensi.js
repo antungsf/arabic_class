@@ -1745,6 +1745,131 @@ document.getElementById('btnBackupExcel').addEventListener('click', async () => 
   }
 });
 
+/* ---------------- ADMIN: Pulihkan dari Backup (hanya data yang hilang) ---------------- */
+const KOLEKSI_PULIHKAN = [
+  { nama: 'kelas_absensi', label: 'Kelas' },
+  { nama: 'siswa',         label: 'Siswa' },
+  { nama: 'pertemuan',     label: 'Absensi (pertemuan)' },
+  { nama: 'nilai',         label: 'Nilai' },
+  { nama: 'jurnal_guru',   label: 'Jurnal Guru' }
+];
+let rencanaPulihkan = null; // { [koleksi]: [{id, data}] }
+
+(function isiPilihanPulihkan(){
+  const wrap = document.getElementById('pilihanPulihkan');
+  wrap.innerHTML = KOLEKSI_PULIHKAN.map(k =>
+    `<label style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;margin:0;">
+      <input type="checkbox" class="cbPulihkan" value="${k.nama}" checked style="width:auto;">${k.label}</label>`).join('');
+  const reset = () => {
+    rencanaPulihkan = null;
+    document.getElementById('pulihkanPratinjau').innerHTML = '';
+    document.getElementById('btnJalankanPulihkan').classList.add('hidden');
+  };
+  wrap.addEventListener('change', reset);
+  document.getElementById('filePulihkan').addEventListener('change', reset);
+})();
+
+function bacaFileTeks(file){
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error('File tidak bisa dibaca.'));
+    r.readAsText(file);
+  });
+}
+
+document.getElementById('btnCekPulihkan').addEventListener('click', async () => {
+  const banner = document.getElementById('pulihkanBanner');
+  const pratinjau = document.getElementById('pulihkanPratinjau');
+  const btnJalan = document.getElementById('btnJalankanPulihkan');
+  const btnCek = document.getElementById('btnCekPulihkan');
+  banner.innerHTML = ''; pratinjau.innerHTML = ''; btnJalan.classList.add('hidden'); rencanaPulihkan = null;
+
+  const file = document.getElementById('filePulihkan').files[0];
+  if(!file){ bannerErr(banner, 'Pilih file backup JSON dahulu.'); return; }
+  const dipilih = [...document.querySelectorAll('.cbPulihkan:checked')].map(cb => cb.value);
+  if(!dipilih.length){ bannerErr(banner, 'Centang minimal satu bagian yang mau dipulihkan.'); return; }
+
+  let paket;
+  try{ paket = JSON.parse(await bacaFileTeks(file)); }
+  catch(e){ bannerErr(banner, 'File bukan JSON yang valid. Pastikan memilih file dari tombol "Download Backup (JSON)".'); return; }
+  if(!paket || typeof paket.data !== 'object'){
+    bannerErr(banner, 'Format file tidak dikenali sebagai backup Arabic Class.'); return;
+  }
+
+  btnCek.disabled = true; btnCek.textContent = 'Memeriksa…';
+  try{
+    const rencana = {};
+    let barisHtml = '', total = 0;
+    for(const nama of dipilih){
+      const label = KOLEKSI_PULIHKAN.find(k => k.nama === nama).label;
+      const isiBackup = Array.isArray(paket.data[nama]) ? paket.data[nama] : [];
+      const snap = await db.collection(nama).get();
+      const idSekarang = new Set();
+      snap.forEach(doc => idSekarang.add(doc.id));
+      const hilang = isiBackup.filter(d => d && d.id && !idSekarang.has(d.id)).map(d => {
+        const { id, ...data } = d;
+        return { id, data };
+      });
+      rencana[nama] = hilang;
+      total += hilang.length;
+      barisHtml += `<tr><td>${label}</td><td>${isiBackup.length}</td><td>${snap.size}</td><td><b>${hilang.length}</b></td></tr>`;
+    }
+    const tglBackup = paket.dibuatPada ? new Date(paket.dibuatPada).toLocaleString('id-ID') : 'tidak diketahui';
+    pratinjau.innerHTML = `
+      <p class="hint" style="margin:6px 0 8px;">File backup dibuat: <b>${escapeHtml(tglBackup)}</b></p>
+      <div class="table-scroll" style="margin-bottom:12px;"><table>
+        <thead><tr><th>Bagian</th><th>Di file backup</th><th>Di sistem sekarang</th><th>Akan dikembalikan</th></tr></thead>
+        <tbody>${barisHtml}</tbody></table></div>`;
+    if(total === 0){
+      bannerOk(banner, 'Tidak ada data yang hilang — semua isi backup masih ada di sistem. Tidak perlu dipulihkan.');
+      return;
+    }
+    rencanaPulihkan = rencana;
+    bannerOk(banner, `${total} data akan dikembalikan. Data yang masih ada di sistem tidak akan diubah. Klik "Pulihkan Sekarang" untuk menjalankan.`);
+    btnJalan.classList.remove('hidden');
+  }catch(err){
+    bannerErr(banner, 'Gagal memeriksa: ' + escapeHtml(err.message));
+  }finally{
+    btnCek.disabled = false; btnCek.textContent = 'Periksa File';
+  }
+});
+
+document.getElementById('btnJalankanPulihkan').addEventListener('click', async () => {
+  const banner = document.getElementById('pulihkanBanner');
+  const btn = document.getElementById('btnJalankanPulihkan');
+  if(!rencanaPulihkan) return;
+  const total = Object.values(rencanaPulihkan).reduce((a, l) => a + l.length, 0);
+  if(!confirm(`Kembalikan ${total} data yang hilang dari file backup? Data yang masih ada tidak akan diubah.`)) return;
+
+  btn.disabled = true; btn.textContent = 'Memulihkan…';
+  let berhasil = 0;
+  try{
+    for(const nama of Object.keys(rencanaPulihkan)){
+      const daftar = rencanaPulihkan[nama];
+      // Firestore membatasi 500 operasi per batch
+      for(let i = 0; i < daftar.length; i += 400){
+        const batch = db.batch();
+        daftar.slice(i, i + 400).forEach(item => {
+          batch.set(db.collection(nama).doc(item.id), item.data);
+        });
+        await batch.commit();
+        berhasil += Math.min(400, daftar.length - i);
+        btn.textContent = `Memulihkan… ${berhasil}/${total}`;
+      }
+    }
+    bannerOk(banner, `Selesai. ${berhasil} data berhasil dikembalikan.`);
+    rencanaPulihkan = null;
+    btn.classList.add('hidden');
+    document.getElementById('pulihkanPratinjau').innerHTML = '';
+    loadKelasAdmin(); loadKelasSelects();
+  }catch(err){
+    bannerErr(banner, `Berhenti setelah ${berhasil} dari ${total} data. ${escapeHtml(err.message)} — klik "Periksa File" lagi untuk melanjutkan sisanya.`);
+  }finally{
+    btn.disabled = false; btn.textContent = 'Pulihkan Sekarang';
+  }
+});
+
 if(CONFIG_BELUM_DIISI){
   document.getElementById('kelasPublikList').innerHTML =
     '<div class="empty">Konfigurasi Firebase belum diisi. Admin perlu mengisi <code>firebaseConfig</code> di absensi.html (samakan dengan ruang-ujian.html).</div>';
